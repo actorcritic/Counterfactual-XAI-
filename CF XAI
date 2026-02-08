@@ -1,0 +1,309 @@
+import os, random, math
+import numpy as np
+import torch, torch.nn as nn, torch.optim as optim, torch.nn.functional as F
+import torchvision, torchvision.transforms as transforms
+from torch.utils.data import DataLoader
+
+# Repro
+def set_seed(s=42):
+    random.seed(s); np.random.seed(s)
+    torch.manual_seed(s); torch.cuda.manual_seed_all(s)
+set_seed(42)
+
+device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
+print('Device:', device)
+
+\
+CIFAR_MEAN = (0.4914, 0.4822, 0.4465)
+CIFAR_STD  = (0.2470, 0.2435, 0.2616)
+
+transform = transforms.Compose([
+    transforms.ToTensor(),
+    transforms.Normalize(mean=CIFAR_MEAN, std=CIFAR_STD),
+])
+
+train_dataset = torchvision.datasets.CIFAR10("./data", train=True,  download=True, transform=transform)
+test_dataset  = torchvision.datasets.CIFAR10("./data", train=False, download=True, transform=transform)
+
+train_loader = DataLoader(train_dataset, batch_size=64, shuffle=True,  num_workers=2, pin_memory=(device.type=='cuda'))
+test_loader  = DataLoader(test_dataset,  batch_size=64, shuffle=False, num_workers=2, pin_memory=(device.type=='cuda'))
+
+-
+class TinyCifar(nn.Module):
+    def __init__(self, num_classes=10):
+        super().__init__()
+        self.feat = nn.Sequential(
+            nn.Conv2d(3, 32, 3, padding=1), nn.ReLU(),
+            nn.Conv2d(32,64, 3, padding=1), nn.ReLU(),
+            nn.MaxPool2d(2),
+            nn.Conv2d(64,96, 3, padding=1), nn.ReLU(),
+            nn.Dropout(0.1),
+            nn.Flatten()
+        )
+        self.classifier = nn.Linear(96*16*16, num_classes)
+    def forward(self, x):
+        return self.classifier(self.feat(x))
+
+clf = TinyCifar().to(device)
+criterion = nn.CrossEntropyLoss()
+opt_clf = optim.Adam(clf.parameters(), lr=1e-3, weight_decay=1e-4)
+
+def train_classifier(model, loader, epochs=12):
+    model.train()
+    for ep in range(epochs):
+        tot=0.0
+        for x,y in loader:
+            x,y = x.to(device), y.to(device)
+            opt_clf.zero_grad(set_to_none=True)
+            loss = criterion(model(x), y)
+            loss.backward(); opt_clf.step()
+            tot += loss.item()
+        print(f"[clf] epoch {ep+1:02d}/{epochs}  loss={tot/len(loader):.4f}")
+
+@torch.no_grad()
+def accuracy(model, loader):
+    model.eval(); corr=tot=0
+    for x,y in loader:
+        x,y = x.to(device), y.to(device)
+        corr += (model(x).argmax(1)==y).sum().item()
+        tot  += y.size(0)
+    return 100.0*corr/tot
+
+train_classifier(clf, train_loader, epochs=12)
+print("Test acc:", f"{accuracy(clf, test_loader):.2f}%")
+
+for p in clf.parameters(): p.requires_grad = False
+clf.eval()
+
+
+
+import math, torch, torch.nn as nn, torch.nn.functional as F
+
+CIFAR_MEAN = (0.4914, 0.4822, 0.4465)
+CIFAR_STD  = (0.2470, 0.2435, 0.2616)
+
+def clamp_like_cifar(x, mean=CIFAR_MEAN, std=CIFAR_STD):
+    m = torch.tensor(mean, device=x.device).view(1,3,1,1)
+    s = torch.tensor(std,  device=x.device).view(1,3,1,1)
+    x01 = (x*s + m).clamp(0,1)
+    return ((x01 - m)/s).clamp(-10,10)
+
+def tv_loss_per_sample(img, kind="l2", eps=1e-8):
+    dx = img[:,:,1:,:] - img[:,:,:-1,:]
+    dy = img[:,:,:,1:] - img[:,:,:,:-1]
+    if kind=="l1":   return dx.abs().mean((1,2,3)) + dy.abs().mean((1,2,3))
+    if kind=="iso":  return (dx.pow(2)+dy.pow(2)+eps).sqrt().mean((1,2,3))
+    return dx.pow(2).mean((1,2,3)) + dy.pow(2).mean((1,2,3))
+
+def patch_pool(Fmap, P=8):
+    pooled = F.adaptive_avg_pool2d(Fmap, (P,P))
+    B,C,PP,_ = pooled.shape
+    return pooled.permute(0,2,3,1).reshape(B, PP*PP, C)
+
+def unpatch(nodes, out_hw, mode="bilinear"):
+    B,N,C = nodes.shape
+    P = int(math.isqrt(N)); assert P*P==N
+    tiles = nodes.view(B, P, P, C).permute(0,3,1,2)
+    return F.interpolate(tiles, size=out_hw, mode=mode, align_corners=False if mode!="nearest" else None)
+
+def make_grid_adj(P=8, diag=True, device="cpu"):
+    N = P*P
+    A = torch.zeros(N, N, dtype=torch.float32, device=device)
+    def idx(r,c): return r*P + c
+    nbrs = [(-1,0),(1,0),(0,-1),(0,1)]
+    if diag: nbrs += [(-1,-1),(-1,1),(1,-1),(1,1)]
+    for r in range(P):
+        for c in range(P):
+            i = idx(r,c); A[i,i] = 1.0
+            for dr,dc in nbrs:
+                rr,cc = r+dr,c+dc
+                if 0 <= rr < P and 0 <= cc < P:
+                    A[i, idx(rr,cc)] = 1.0
+    d = A.sum(1).clamp_min(1e-6).pow(-0.5)
+    return d[:,None]*A*d[None,:]  # Â = D^{-1/2} A D^{-1/2}
+
+class GCNLayer(nn.Module):
+    def __init__(self, in_dim, out_dim, A_hat):
+        super().__init__()
+        self.lin = nn.Linear(in_dim, out_dim, bias=False)
+        self.act = nn.ReLU()
+        self.register_buffer("A_hat", A_hat)
+    def forward(self, X):
+        H = self.lin(X)
+        H = torch.einsum("ij,bjk->bik", self.A_hat, H)
+        return self.act(H)
+
+class GraphActorCF(nn.Module):
+    def __init__(self, P, A_hat, feat_c=64, hidden=128, upsample_mode="bilinear"):
+        super().__init__()
+        self.P = P; self.upsample_mode = upsample_mode
+        self.backbone = nn.Sequential(
+            nn.Conv2d(3, feat_c, 3, padding=1), nn.ReLU(),
+            nn.Conv2d(feat_c, feat_c, 3, padding=1), nn.ReLU(),
+        )
+        self.g1 = GCNLayer(feat_c, hidden, A_hat)
+        self.g2 = GCNLayer(hidden, hidden, A_hat)
+        self.mask_head  = nn.Linear(hidden, 1)   ]
+        self.shift_head = nn.Linear(hidden, 3)
+        self.log_std = nn.Parameter(torch.full((1,3,1,1), -1.6))
+    def forward(self, x):
+        B,_,H,W = x.shape
+        Fmap = self.backbone(x)
+        Xn   = patch_pool(Fmap, self.P)
+        Hn   = self.g2(self.g1(Xn))
+        m    = torch.sigmoid(self.mask_head(Hn))
+        b    = torch.tanh(self.shift_head(Hn))
+        d_nodes = m * b
+        mu   = unpatch(d_nodes, out_hw=(H,W), mode=self.upsample_mode)
+        std  = self.log_std.exp().clamp(1e-3, 2.0)
+        m_nodes = m.squeeze(-1)
+        return mu, std, m_nodes
+
+class GraphCritic(nn.Module):
+    def __init__(self, P, A_hat, feat_c=64, hidden=128):
+        super().__init__()
+        self.P = P
+        self.backbone = nn.Sequential(
+            nn.Conv2d(3, feat_c, 3, padding=1), nn.ReLU(),
+            nn.Conv2d(feat_c, feat_c, 3, padding=1), nn.ReLU(),
+        )
+        self.g1 = GCNLayer(feat_c, hidden, A_hat)
+        self.g2 = GCNLayer(hidden, hidden, A_hat)
+        self.readout = nn.Sequential(nn.Linear(hidden, 64), nn.ReLU(), nn.Linear(64,1))
+    def forward(self, x):
+        Fmap = self.backbone(x)
+        Xn   = patch_pool(Fmap, self.P)
+        Hn   = self.g2(self.g1(Xn))
+        return self.readout(Hn.mean(1)).squeeze(-1)   # (B,)
+
+TAU, CAP = 0.0, 0.5
+ENTROPY_B = 5e-4
+K_SAMPLES = 4
+
+
+W_CONF        = 12.0
+LAMBDA_PROX   = 0.02
+LAMBDA_SMOOTH = 0.003
+LAMBDA_SPARS  = 0.05
+
+@torch.no_grad()
+def nearest_rival(z):               # z:(B,C)
+    y = z.argmax(1)
+    z2 = z.clone(); z2[torch.arange(z.size(0)), y] = -1e9
+    t = z2.argmax(1)
+    return y, t
+
+@torch.no_grad()
+def current_margin(z, y, t):        # z:(B,C), y,t:(B,)
+    return z.gather(1, t[:,None]).squeeze(1) - z.gather(1, y[:,None]).squeeze(1)
+
+def cf_step_ac(actor, critic, clf, x, epsilon, P=8):
+    mu, std, m_nodes = actor(x)
+    dist  = torch.distributions.Normal(mu, std)
+
+    with torch.no_grad():
+        z0 = clf(x)
+        y, t = nearest_rival(z0)
+
+    logpL, entL, valL, rewL = [], [], [], []
+    flips = 0.0
+
+    for _ in range(K_SAMPLES):
+        eps   = dist.rsample()
+        delta = torch.tanh(eps) * epsilon
+        x_cf  = clamp_like_cifar(x + delta)
+
+        with torch.no_grad():
+            zc  = clf(x_cf)
+            ycf = zc.argmax(1)
+            flips += (ycf != y).float().mean().item()
+            m_now = current_margin(zc, y, t)
+
+        r_valid = torch.clamp(m_now - TAU, min=0.0, max=CAP)
+        l2       = delta.pow(2).mean((1,2,3))
+        tv_delta = tv_loss_per_sample(delta)
+
+        M_img = unpatch(m_nodes.unsqueeze(-1), out_hw=x.shape[-2:], mode="bilinear")  # (B,1,H,W)
+        tv_mask = tv_loss_per_sample(M_img)
+        area    = m_nodes.mean(1)
+
+        reward = (W_CONF*r_valid
+                  - LAMBDA_PROX*l2
+                  - LAMBDA_SMOOTH*(tv_delta + tv_mask)
+                  - LAMBDA_SPARS*area)                         # (B,)
+
+        logp    = dist.log_prob(eps).mean((1,2,3))             # (B,)
+        entropy = dist.entropy().mean((1,2,3))                 # (B,)
+        value   = critic(x)                                    # (B,)
+
+        logpL.append(logp); entL.append(entropy); valL.append(value); rewL.append(reward)
+
+    logp    = torch.stack(logpL).mean(0)
+    entropy = torch.stack(entL).mean(0)
+    value   = torch.stack(valL).mean(0)
+    reward  = torch.stack(rewL).mean(0)
+    flip_rate = flips / K_SAMPLES
+    return logp, entropy, value, reward, flip_rate
+
+GRAD_CLIP_NORM = 1.0
+LR_CF          = 1e-3
+EPSILON_START  = 0.20
+EPSILON_END    = 0.55
+
+def train_cf_ac(actor, critic, clf, loader, epochs=12, P=8, device="cuda"):
+    opt = torch.optim.Adam(list(actor.parameters()) + list(critic.parameters()), lr=LR_CF)
+
+    for ep in range(1, epochs+1):
+        # smooth epsilon schedule
+        tprog = (ep-1) / max(1, epochs-1)
+        epsilon = EPSILON_START + (EPSILON_END - EPSILON_START) * (0.6*tprog + 0.4*max(0.0, 2*tprog-1))
+
+        actor.train(); critic.train()
+        avg_rew = avg_flip = 0.0; nb = 0
+
+        for x,_ in loader:
+            x = x.to(device)
+
+            logp, ent, val, rew, flip_rate = cf_step_ac(actor, critic, clf, x, epsilon, P=P)
+
+            # advantage baseline (normalize)
+            adv = (rew - val.detach())
+            adv = (adv - adv.mean()) / (adv.std() + 1e-6)
+
+            actor_loss  = -(logp * adv).mean() - ENTROPY_B * ent.mean()
+            critic_loss = (val - rew.detach()).pow(2).mean()
+            loss = actor_loss + critic_loss
+
+            opt.zero_grad(set_to_none=True)
+            loss.backward()
+            nn.utils.clip_grad_norm_(list(actor.parameters())+list(critic.parameters()), GRAD_CLIP_NORM)
+            opt.step()
+
+            avg_rew  += rew.mean().item()
+            avg_flip += flip_rate
+            nb += 1
+
+        print(f"[CF {ep:02d}/{epochs}] eps={epsilon:.3f}  Reward={avg_rew/nb:+.4f}  FlipRate={avg_flip/nb:.3f}")
+
+P = 8
+A_hat = make_grid_adj(P=P, diag=True, device=next(clf.parameters()).device)
+
+
+actor  = GraphActorCF(P=P, A_hat=A_hat, upsample_mode="bilinear").to(next(clf.parameters()).device)
+critic = GraphCritic(P=P, A_hat=A_hat).to(next(clf.parameters()).device)
+
+
+train_cf_ac(actor, critic, clf, train_loader, epochs=12, P=P, device=next(clf.parameters()).device)
+
+@torch.no_grad()
+def make_cf(actor, clf, x, epsilon=0.5, P=8):
+    actor.eval(); clf.eval()
+    x = x.to(next(actor.parameters()).device)
+    mu, std, m_nodes = actor(x)
+    dist  = torch.distributions.Normal(mu, std)
+    eps   = dist.sample()
+    delta = torch.tanh(eps) * epsilon
+    x_cf  = clamp_like_cifar(x + delta)
+    mask_img = unpatch(m_nodes.unsqueeze(-1), out_hw=x.shape[-2:], mode="bilinear")  # (B,1,H,W)
+    return x_cf, mask_img, delta
+
